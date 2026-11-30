@@ -23,6 +23,7 @@ jobs:
       - name: Bump ${{ matrix.cask }} if a new version exists
         env:
           HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           brew tap nikbucher/tap
           git config --global user.name "github-actions[bot]"
@@ -35,5 +36,32 @@ jobs:
             exit 0
           fi
           latest=$(echo "$json" | jq -r '.[0].version.latest')
-          # --no-audit: FreeTube only publishes GitHub pre-releases, which the audit rejects
-          brew bump-cask-pr --no-fork --no-browse --no-audit --version "$latest" "$cask"
+          branch="bump-${{ matrix.cask }}-$latest"
+
+          # Prints "<url> <head sha>" of the open bump PR from this repository (forks are ignored)
+          find_pr() {
+            gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --base main --state open \
+              --json url,headRefOid,isCrossRepository \
+              --jq 'map(select(.isCrossRepository | not)) | .[0] // empty | "\(.url) \(.headRefOid)"'
+          }
+
+          # A PR left over from a failed run is tested and merged again instead of being recreated
+          pr=$(find_pr)
+          if [ -z "$pr" ]; then
+            # --no-audit: FreeTube only publishes GitHub pre-releases, which the audit rejects
+            brew bump-cask-pr --no-fork --no-browse --no-audit --version "$latest" "$cask"
+            pr=$(find_pr)
+          fi
+          if [ -z "$pr" ]; then
+            echo "::error::No open pull request found for $branch"
+            exit 1
+          fi
+          read -r url sha <<< "$pr"
+
+          # Install exactly the commit that gets merged; auto-update would move the tap away from it
+          tap=$(brew --repo nikbucher/tap)
+          git -C "$tap" fetch origin "$sha"
+          git -C "$tap" checkout --detach "$sha"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask "$cask"
+
+          gh pr merge "$url" --rebase --match-head-commit "$sha"
